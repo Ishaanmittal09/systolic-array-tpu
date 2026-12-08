@@ -3,13 +3,14 @@ VVP      ?= vvp
 GTKWAVE  ?= gtkwave
 PYTHON   ?= python3
 
-RTL_SRCS = rtl/mac_pe.v rtl/systolic_array.v rtl/post_proc.v rtl/tpu_top.v
+RTL_SRCS = rtl/mac_pe.v rtl/systolic_array.v rtl/post_proc.v rtl/tpu_top.v rtl/tpu_axil_wrapper.v
 TB_SRC   = tb/tb_tpu_top.v
 SIM_OUT  = build/tpu_top.vvp
 PP_OUT   = build/tb_post_proc.vvp
+AXIL_OUT = build/tb_tpu_axil.vvp
 VCD_OUT  = tpu_top.vcd
 
-.PHONY: all vectors sim sim_post_proc test lint wave clean
+.PHONY: all vectors sim sim_post_proc sim_axil test lint wave clean
 
 all: test
 
@@ -21,12 +22,17 @@ sim_post_proc:
 	$(IVERILOG) -g2012 -Wall -o $(PP_OUT) rtl/post_proc.v tb/tb_post_proc.v
 	$(VVP) $(PP_OUT)
 
+sim_axil:
+	@mkdir -p build
+	$(IVERILOG) -g2012 -Wall -o $(AXIL_OUT) $(RTL_SRCS) tb/tb_tpu_axil.v
+	$(VVP) $(AXIL_OUT)
+
 sim: vectors
 	@mkdir -p build
 	$(IVERILOG) -g2012 -Wall -o $(SIM_OUT) $(RTL_SRCS) $(TB_SRC)
 	$(VVP) $(SIM_OUT)
 
-test: sim_post_proc sim
+test: sim_post_proc sim_axil sim
 
 lint:
 	@mkdir -p build
