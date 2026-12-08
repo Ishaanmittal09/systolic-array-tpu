@@ -28,21 +28,44 @@ For every Processing Element $\text{PE}(i, j)$ to receive $A[i][k]$ and $B[k][j]
 
 ---
 
+## AMBA AXI4-Lite Slave Interface (`rtl/tpu_axil_wrapper.v`)
+
+For SoC integration, `tpu_axil_wrapper` wraps `tpu_top` with a full 5-channel **AMBA AXI4-Lite** slave (`AW`, `W`, `B`, `AR`, `R`) supporting decoupled `AW`/`W` channel arrival, `BREADY`/`RREADY` backpressure stalls, and `OKAY`/`SLVERR` responses:
+
+| Byte Address | Register | Access | Description |
+| :--- | :--- | :--- | :--- |
+| `0x000` | `CTRL` | R/W | `bit[0]` = `start` (W1P), `bit[1]` = `relu_en`, `bits[7:4]` = `shift_amt` |
+| `0x004` | `STATUS` | R | `bit[0]` = `busy`, `bit[1]` = `done` |
+| `0x008` | `CYCLE_CNT` | R | 32-bit compute cycle counter |
+| `0x00C` | `MAC_CNT` | R | 32-bit cumulative MAC ops counter |
+| `0x040–0x07C` | `MAT_A[0..15]` | W | Matrix `A` INT8 elements (row-major, word-aligned) |
+| `0x080–0x0BC` | `MAT_B[0..15]` | W | Matrix `B` INT8 elements (row-major, word-aligned) |
+| `0x0C0–0x0CC` | `BIAS[0..3]` | W | Per-column INT32 bias vector |
+| `0x100–0x13C` | `C_RAW[0..15]` | R | Raw INT32 accumulator outputs |
+| `0x140–0x17C` | `C_QUANT[0..15]` | R | Sign-extended INT8 post-processed outputs |
+
+---
+
 ## Repository Structure
 
 ```text
 systolic-array-tpu/
+├── .github/workflows/
+│   └── ci.yml              # Automated iverilog lint & full testbench CI
 ├── rtl/
-│   ├── mac_pe.v          # Signed INT8xINT8->INT32 MAC Processing Element
-│   ├── systolic_array.v  # Parameterized NxN 2D systolic grid (Verilog generate)
-│   ├── post_proc.v       # Bias add + optional ReLU + arithmetic shift + INT8 clamp
-│   └── tpu_top.v         # Top-level TPU: scratchpad, skewer, FSM, perf counters
+│   ├── mac_pe.v            # Signed INT8xINT8->INT32 MAC Processing Element
+│   ├── systolic_array.v    # Parameterized NxN 2D systolic grid (Verilog generate)
+│   ├── post_proc.v         # Bias add + optional ReLU + arithmetic shift + INT8 clamp
+│   ├── tpu_top.v           # Top-level TPU: scratchpad, skewer, FSM, perf counters
+│   └── tpu_axil_wrapper.v  # AMBA AXI4-Lite slave wrapper with decoupled AW/W channels
 ├── scripts/
-│   └── gen_vectors.py    # Python golden reference model & hex vector generator
+│   └── gen_vectors.py      # Python golden reference model & hex vector generator
 ├── tb/
-│   ├── tb_tpu_top.v      # Self-checking testbench (19 test suites / 320+ element checks)
+│   ├── tb_post_proc.v      # Standalone post_proc unit testbench (12/12 checks)
+│   ├── tb_tpu_axil.v       # AXI4-Lite wrapper testbench (10/10 checks)
+│   ├── tb_tpu_top.v        # Top-level golden-vector testbench (19/19 checks)
 │   └── golden_vectors.hex
-├── Makefile              # One-command vector gen, lint, sim, and waveform targets
+├── Makefile                # One-command lint, unit/AXI/top-level tests, and wave targets
 └── README.md
 ```
 
@@ -57,15 +80,19 @@ Verified with Icarus Verilog (`iverilog -g2001 -Wall` lint + `iverilog -g2012 -W
 - **Test 3 — Neural-Net Post-Processing:** Positive saturation (`> 127 → +127`), biased/shifted exact value, ReLU zero-clamping, and negative saturation (`< -128 → -128`).
 - **Test 4 — 10 Randomized Golden Matrices:** 160 `INT32` + 160 quantized `INT8` outputs (320 element checks) verified **bit-exact** against Python, plus cumulative 768-MAC counter check.
 
-**Result:** `19/19 PASSED` with zero compiler/lint warnings.
+**Result:**
+- `tb_post_proc.v`: **`12/12 PASSED`** (Bias, ReLU, signed shifts `0..15`, INT8 saturation)
+- `tb_tpu_axil.v`: **`10/10 PASSED`** (decoupled `AW`/`W`, `BREADY`/`RREADY` stalls, end-to-end GEMM, `SLVERR`)
+- `tb_tpu_top.v`: **`19/19 PASSED`** (320+ Python golden-reference checks)
+- Strict Verilog-2001 lint (`make lint`): **0 warnings**, verified on every push via GitHub Actions CI.
 
 ---
 
 ## Quick Start
 
 ```bash
-# Generate Python golden vectors and run full self-checking simulation
-make sim
+# Run all testbenches (post_proc unit + AXI4-Lite wrapper + top-level golden suite)
+make test
 
 # Run strict Verilog-2001 RTL lint check (zero warnings)
 make lint
