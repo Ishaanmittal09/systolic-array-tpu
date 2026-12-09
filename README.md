@@ -57,12 +57,15 @@ systolic-array-tpu/
 │   ├── systolic_array.v    # Parameterized NxN 2D systolic grid (Verilog generate)
 │   ├── post_proc.v         # Bias add + optional ReLU + arithmetic shift + INT8 clamp
 │   ├── tpu_top.v           # Top-level TPU: scratchpad, skewer, FSM, perf counters
-│   └── tpu_axil_wrapper.v  # AMBA AXI4-Lite slave wrapper with decoupled AW/W channels
+│   ├── tpu_axil_wrapper.v  # AMBA AXI4-Lite slave wrapper with decoupled AW/W channels
+│   ├── sync_2ff.v          # Parameterized 2-FF Clock Domain Crossing synchronizer
+│   └── async_fifo.v        # Dual-clock Gray-code Asynchronous CDC FIFO (Cliff Cummings)
 ├── scripts/
 │   └── gen_vectors.py      # Python golden reference model & hex vector generator
 ├── tb/
 │   ├── tb_post_proc.v      # Standalone post_proc unit testbench (12/12 checks)
 │   ├── tb_tpu_axil.v       # AXI4-Lite wrapper testbench (10/10 checks)
+│   ├── tb_async_fifo.v     # Dual-clock CDC FIFO scoreboard testbench (7/7 checks)
 │   ├── tb_tpu_top.v        # Top-level golden-vector testbench (19/19 checks)
 │   └── golden_vectors.hex
 ├── Makefile                # One-command lint, unit/AXI/top-level tests, and wave targets
@@ -83,6 +86,7 @@ Verified with Icarus Verilog (`iverilog -g2001 -Wall` lint + `iverilog -g2012 -W
 **Result:**
 - `tb_post_proc.v`: **`12/12 PASSED`** (Bias, ReLU, signed shifts `0..15`, INT8 saturation)
 - `tb_tpu_axil.v`: **`10/10 PASSED`** (decoupled `AW`/`W`, `BREADY`/`RREADY` stalls, end-to-end GEMM, `SLVERR`)
+- `tb_async_fifo.v`: **`7/7 PASSED`** (dual-clock non-harmonic 100 MHz ↔ 38.5 MHz Gray-code CDC streaming, full/empty bounds)
 - `tb_tpu_top.v`: **`19/19 PASSED`** (320+ Python golden-reference checks)
 - Strict Verilog-2001 lint (`make lint`): **0 warnings**, verified on every push via GitHub Actions CI.
 
