@@ -3,15 +3,16 @@ VVP      ?= vvp
 GTKWAVE  ?= gtkwave
 PYTHON   ?= python3
 
-RTL_SRCS = rtl/mac_pe.v rtl/systolic_array.v rtl/post_proc.v rtl/tpu_top.v rtl/tpu_axil_wrapper.v rtl/sync_2ff.v rtl/async_fifo.v
-TB_SRC   = tb/tb_tpu_top.v
-SIM_OUT  = build/tpu_top.vvp
-PP_OUT   = build/tb_post_proc.vvp
-AXIL_OUT = build/tb_tpu_axil.vvp
-CDC_OUT  = build/tb_async_fifo.vvp
-VCD_OUT  = tpu_top.vcd
+RTL_SRCS    = rtl/mac_pe.v rtl/systolic_array.v rtl/post_proc.v rtl/tpu_top.v rtl/tpu_axil_wrapper.v rtl/sync_2ff.v rtl/async_fifo.v rtl/tpu_cdc_top.v
+TB_SRC      = tb/tb_tpu_top.v
+SIM_OUT     = build/tpu_top.vvp
+PP_OUT      = build/tb_post_proc.vvp
+AXIL_OUT    = build/tb_tpu_axil.vvp
+CDC_OUT     = build/tb_async_fifo.vvp
+TPU_CDC_OUT = build/tb_tpu_cdc.vvp
+VCD_OUT     = tpu_top.vcd
 
-.PHONY: all vectors sim sim_post_proc sim_axil sim_cdc test lint wave clean
+.PHONY: all vectors sim sim_post_proc sim_axil sim_cdc sim_tpu_cdc test lint wave clean
 
 all: test
 
@@ -33,12 +34,17 @@ sim_cdc:
 	$(IVERILOG) -g2012 -Wall -o $(CDC_OUT) rtl/sync_2ff.v rtl/async_fifo.v tb/tb_async_fifo.v
 	$(VVP) $(CDC_OUT)
 
+sim_tpu_cdc:
+	@mkdir -p build
+	$(IVERILOG) -g2012 -Wall -o $(TPU_CDC_OUT) $(RTL_SRCS) tb/tb_tpu_cdc.v
+	$(VVP) $(TPU_CDC_OUT)
+
 sim: vectors
 	@mkdir -p build
 	$(IVERILOG) -g2012 -Wall -o $(SIM_OUT) $(RTL_SRCS) $(TB_SRC)
 	$(VVP) $(SIM_OUT)
 
-test: sim_post_proc sim_axil sim_cdc sim
+test: sim_post_proc sim_axil sim_cdc sim_tpu_cdc sim
 
 lint:
 	@mkdir -p build
