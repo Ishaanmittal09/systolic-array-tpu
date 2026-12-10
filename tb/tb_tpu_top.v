@@ -25,9 +25,12 @@ module tb_tpu_top;
     reg                         rst_n;
     reg                         start;
     reg                         relu_en;
+    reg                         double_buf_en;
     reg  [3:0]                  shift_amt;
     wire                        busy;
     wire                        done;
+    wire                        active_bank;
+    wire                        wr_bank;
 
     reg                         wr_en;
     reg  [1:0]                  wr_sel;
@@ -56,9 +59,12 @@ module tb_tpu_top;
         .rst_n         (rst_n),
         .start         (start),
         .relu_en       (relu_en),
+        .double_buf_en (double_buf_en),
         .shift_amt     (shift_amt),
         .busy          (busy),
         .done          (done),
+        .active_bank   (active_bank),
+        .wr_bank       (wr_bank),
         .wr_en         (wr_en),
         .wr_sel        (wr_sel),
         .wr_idx        (wr_idx),
@@ -134,9 +140,10 @@ module tb_tpu_top;
         $readmemh("tb/golden_vectors.hex", golden_mem);
 
         rst_n     = 1'b0;
-        start     = 1'b0;
-        relu_en   = 1'b0;
-        shift_amt = 4'd0;
+        start         = 1'b0;
+        relu_en       = 1'b0;
+        double_buf_en = 1'b0;
+        shift_amt     = 4'd0;
         wr_en     = 1'b0;
         wr_sel    = 2'd0;
         wr_idx    = 4'd0;
@@ -257,6 +264,58 @@ module tb_tpu_top;
 
         // Verify total accumulated MAC counter: 12 runs * 64 MACs = 768
         check(mac_ops_count == 32'd768, "Cumulative MAC counter == 768 across 12 GEMM runs");
+
+        // ---------------------------------------------------------------------
+        // TEST 5: Ping-Pong Double-Buffered Scratchpad (Overlapped Load + Compute)
+        // ---------------------------------------------------------------------
+        $display("\n=== TEST 5: Ping-Pong Double-Buffered Scratchpad ===");
+        double_buf_en = 1'b1;
+        relu_en       = 1'b0;
+        shift_amt     = 4'd0;
+
+        // Preload Tile 1 into Bank 0: A1 = 2*I, B1 = all 3s -> C1 = all 6s
+        for (i = 0; i < 16; i = i + 1) begin
+            write_mem(2'd0, i[3:0], ((i / 4) == (i % 4)) ? 32'sd2 : 32'sd0);
+            write_mem(2'd1, i[3:0], 32'sd3);
+        end
+        for (j = 0; j < 4; j = j + 1) write_mem(2'd2, j[3:0], 32'sd1);
+
+        // Pulse start: active_bank <= 0, wr_bank <= 1
+        @(negedge clk); start = 1'b1;
+        @(posedge clk);
+        @(negedge clk); start = 1'b0;
+
+        // Immediately while busy==1, preload Tile 2 into shadow Bank 1:
+        // A2 = 5*I, B2 = all 4s -> C2 = all 20s, Bias = 2
+        check(busy == 1'b1 && active_bank == 1'b0 && wr_bank == 1'b1,
+              "Ping-Pong bank swap on start: active_bank=0, wr_bank=1 while busy=1");
+        for (i = 0; i < 16; i = i + 1) begin
+            write_mem(2'd0, i[3:0], ((i / 4) == (i % 4)) ? 32'sd5 : 32'sd0);
+            write_mem(2'd1, i[3:0], 32'sd4);
+        end
+        for (j = 0; j < 4; j = j + 1) write_mem(2'd2, j[3:0], 32'sd2);
+
+        // Tile 1 should already be done (or finish now) without any corruption from Tile 2 writes
+        while (!done) @(posedge clk);
+        @(negedge clk);
+        ok = 1'b1;
+        for (i = 0; i < 16; i = i + 1) begin
+            rd_idx = i[3:0]; #1;
+            if (rd_c_raw !== 32'sd6 || rd_c_quant !== 8'sd7) ok = 1'b0;
+        end
+        check(ok, "Tile 1 (Bank 0) output bit-exact (6 raw / 7 quant) despite concurrent Bank 1 load");
+
+        // Launch Tile 2 immediately with ZERO extra load cycles (active_bank <= 1, wr_bank <= 0)
+        run_tpu();
+        check(active_bank == 1'b1 && wr_bank == 1'b0,
+              "Second start swaps cleanly to active_bank=1, wr_bank=0");
+        ok = 1'b1;
+        for (i = 0; i < 16; i = i + 1) begin
+            rd_idx = i[3:0]; #1;
+            if (rd_c_raw !== 32'sd20 || rd_c_quant !== 8'sd22) ok = 1'b0;
+        end
+        check(ok, "Tile 2 (Bank 1) output bit-exact (20 raw / 22 quant) with zero reload overhead");
+        double_buf_en = 1'b0;
 
         // ---------------------------------------------------------------------
         // Summary

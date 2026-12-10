@@ -432,6 +432,59 @@ module tb_tpu_axil;
         axil_read(12'h100, 0, rd_val, resp);
         check($signed(rd_val) == -32'sd120, "Active GEMM output uncorrupted after rejected busy writes");
 
+        // ---------------------------------------------------------------------
+        // Test 7: Ping-Pong Double-Buffered Mode over AXI4-Lite (CTRL[2]=1)
+        // ---------------------------------------------------------------------
+        // Start Bank 0 GEMM with double_buf_en=1 (CTRL = 0x15: shift=1, dbuf=1, relu=0, start=1)
+        // Wait: first set double_buf_en=1 + start=1 -> Bank 0 runs existing 2*I * B while Bank 1 accepts writes!
+        axil_write(12'h000, 32'h0000_0005, 0, resp); // double_buf_en=1, start=1
+        check(resp == RESP_OKAY, "CTRL write enabling Ping-Pong (double_buf_en=1) + start returns OKAY");
+
+        // Immediately while busy=1, write Tile 2 (A = 3*I, B = all 5s -> C = all 15s) to shadow Bank 1
+        // Every write must return OKAY (NOT SLVERR) in double-buffered mode!
+        @(posedge aclk);
+        axil_read(12'h004, 0, rd_val, resp);
+        check(rd_val[0] == 1'b1 && rd_val[2] == 1'b0 && rd_val[3] == 1'b1,
+              "STATUS reports busy=1, active_bank=0, wr_bank=1 during Ping-Pong compute");
+
+        all_match = 1'b1;
+        for (i = 0; i < 16; i = i + 1) begin
+            axil_write(12'h040 + (i * 4), ((i / 4) == (i % 4)) ? 32'sd3 : 32'sd0, 0, resp);
+            if (resp !== RESP_OKAY) all_match = 1'b0;
+            axil_write(12'h080 + (i * 4), 32'sd5, 0, resp);
+            if (resp !== RESP_OKAY) all_match = 1'b0;
+        end
+        for (i = 0; i < 4; i = i + 1) begin
+            axil_write(12'h0C0 + (i * 4), 32'sd0, 0, resp);
+            if (resp !== RESP_OKAY) all_match = 1'b0;
+        end
+        check(all_match, "Shadow Bank 1 AXI writes return OKAY while Bank 0 computes");
+
+        // Poll until Bank 0 finishes & verify Bank 0 result C_RAW[0] == -120 is untouched
+        poll_cnt = 0;
+        rd_val   = 32'd0;
+        while (!rd_val[1] && poll_cnt < 50) begin
+            axil_read(12'h004, 0, rd_val, resp);
+            poll_cnt = poll_cnt + 1;
+        end
+        axil_read(12'h100, 0, rd_val, resp);
+        check($signed(rd_val) == -32'sd120, "Bank 0 result untouched after concurrent AXI Bank 1 preload");
+
+        // Trigger Bank 1 immediately (no reload needed!) and verify C_RAW[0..15] == 15
+        axil_write(12'h000, 32'h0000_0005, 0, resp);
+        poll_cnt = 0;
+        rd_val   = 32'd0;
+        while (!rd_val[1] && poll_cnt < 50) begin
+            axil_read(12'h004, 0, rd_val, resp);
+            poll_cnt = poll_cnt + 1;
+        end
+        all_match = 1'b1;
+        for (i = 0; i < 16; i = i + 1) begin
+            axil_read(12'h100 + (i * 4), 0, rd_val, resp);
+            if ($signed(rd_val) !== 32'sd15) all_match = 1'b0;
+        end
+        check(all_match, "Bank 1 preloaded tile computes 3*I * 5 == 15 across all 16 outputs");
+
         $display("Results: %0d passed, %0d failed.", pass_cnt, fail_cnt);
         if (fail_cnt != 0) begin
             $fatal(1, "AXI4-Lite wrapper verification failed!");
