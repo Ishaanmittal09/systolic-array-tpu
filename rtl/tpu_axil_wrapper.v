@@ -5,8 +5,8 @@
 //              backpressure, and OKAY/SLVERR responses.
 //
 // Register Map (32-bit word-aligned, byte address [11:0]):
-//   0x000  CTRL       [W/R] bit[0]=start (W1P), bit[1]=relu_en, bits[7:4]=shift_amt
-//   0x004  STATUS     [R]   bit[0]=busy, bit[1]=done
+//   0x000  CTRL       [W/R] bit[0]=start (W1P), bit[1]=relu_en, bit[2]=double_buf_en, bits[7:4]=shift_amt
+//   0x004  STATUS     [R]   bit[0]=busy, bit[1]=done, bit[2]=active_bank, bit[3]=wr_bank
 //   0x008  CYCLE_CNT  [R]   32-bit cycle counter
 //   0x00C  MAC_CNT    [R]   32-bit cumulative MAC ops counter
 //   0x040..0x07C  MAT_A[0..15]   [W]   INT8 elements (row-major)
@@ -61,9 +61,12 @@ module tpu_axil_wrapper #(
     // -------------------------------------------------------------------------
     reg                         tpu_start;
     reg                         tpu_relu_en;
+    reg                         tpu_double_buf_en;
     reg  [3:0]                  tpu_shift_amt;
     wire                        tpu_busy;
     wire                        tpu_done;
+    wire                        tpu_active_bank;
+    wire                        tpu_wr_bank;
 
     reg                         tpu_wr_en;
     reg  [1:0]                  tpu_wr_sel;
@@ -85,9 +88,12 @@ module tpu_axil_wrapper #(
         .rst_n         (aresetn),
         .start         (tpu_start),
         .relu_en       (tpu_relu_en),
+        .double_buf_en (tpu_double_buf_en),
         .shift_amt     (tpu_shift_amt),
         .busy          (tpu_busy),
         .done          (tpu_done),
+        .active_bank   (tpu_active_bank),
+        .wr_bank       (tpu_wr_bank),
         .wr_en         (tpu_wr_en),
         .wr_sel        (tpu_wr_sel),
         .wr_idx        (tpu_wr_idx),
@@ -108,8 +114,9 @@ module tpu_axil_wrapper #(
     reg [31:0]           w_data_reg;
     reg [3:0]            w_strb_reg;
 
-    // Shadow copy of per-column BIAS registers for byte-strobe (WSTRB) merging
-    reg [31:0]           bias_shadow [0:N-1];
+    // Shadow copies of per-column BIAS registers (Bank 0 & Bank 1) for WSTRB merging
+    reg [31:0]           bias_shadow0 [0:N-1];
+    reg [31:0]           bias_shadow1 [0:N-1];
 
     assign s_axil_awready = (!aw_captured) && (!s_axil_bvalid);
     assign s_axil_wready  = (!w_captured)  && (!s_axil_bvalid);
@@ -122,33 +129,37 @@ module tpu_axil_wrapper #(
     wire [31:0]           eff_wdata   = w_captured  ? w_data_reg  : s_axil_wdata;
     wire [3:0]            eff_wstrb   = w_captured  ? w_strb_reg  : s_axil_wstrb;
 
-    wire [1:0]  bias_widx   = eff_waddr[3:2];
-    wire [31:0] bias_merged = {
-        eff_wstrb[3] ? eff_wdata[31:24] : bias_shadow[bias_widx][31:24],
-        eff_wstrb[2] ? eff_wdata[23:16] : bias_shadow[bias_widx][23:16],
-        eff_wstrb[1] ? eff_wdata[15:8]  : bias_shadow[bias_widx][15:8],
-        eff_wstrb[0] ? eff_wdata[7:0]   : bias_shadow[bias_widx][7:0]
+    wire        eff_bias_bank = tpu_double_buf_en ? tpu_wr_bank : 1'b0;
+    wire [1:0]  bias_widx     = eff_waddr[3:2];
+    wire [31:0] cur_bias_word = eff_bias_bank ? bias_shadow1[bias_widx] : bias_shadow0[bias_widx];
+    wire [31:0] bias_merged   = {
+        eff_wstrb[3] ? eff_wdata[31:24] : cur_bias_word[31:24],
+        eff_wstrb[2] ? eff_wdata[23:16] : cur_bias_word[23:16],
+        eff_wstrb[1] ? eff_wdata[15:8]  : cur_bias_word[15:8],
+        eff_wstrb[0] ? eff_wdata[7:0]   : cur_bias_word[7:0]
     };
 
     integer bi;
     always @(posedge aclk or negedge aresetn) begin
         if (!aresetn) begin
-            aw_captured   <= 1'b0;
-            aw_addr_reg   <= {ADDR_WIDTH{1'b0}};
-            w_captured    <= 1'b0;
-            w_data_reg    <= 32'd0;
-            w_strb_reg    <= 4'h0;
-            s_axil_bvalid <= 1'b0;
-            s_axil_bresp  <= RESP_OKAY;
-            tpu_start     <= 1'b0;
-            tpu_relu_en   <= 1'b0;
-            tpu_shift_amt <= 4'd0;
-            tpu_wr_en     <= 1'b0;
-            tpu_wr_sel    <= 2'd0;
-            tpu_wr_idx    <= 4'd0;
-            tpu_wr_data   <= {ACC_WIDTH{1'b0}};
+            aw_captured       <= 1'b0;
+            aw_addr_reg       <= {ADDR_WIDTH{1'b0}};
+            w_captured        <= 1'b0;
+            w_data_reg        <= 32'd0;
+            w_strb_reg        <= 4'h0;
+            s_axil_bvalid     <= 1'b0;
+            s_axil_bresp      <= RESP_OKAY;
+            tpu_start         <= 1'b0;
+            tpu_relu_en       <= 1'b0;
+            tpu_double_buf_en <= 1'b0;
+            tpu_shift_amt     <= 4'd0;
+            tpu_wr_en         <= 1'b0;
+            tpu_wr_sel        <= 2'd0;
+            tpu_wr_idx        <= 4'd0;
+            tpu_wr_data       <= {ACC_WIDTH{1'b0}};
             for (bi = 0; bi < N; bi = bi + 1) begin
-                bias_shadow[bi] <= 32'd0;
+                bias_shadow0[bi] <= 32'd0;
+                bias_shadow1[bi] <= 32'd0;
             end
         end else begin
             // Default single-cycle pulses
@@ -183,13 +194,14 @@ module tpu_axil_wrapper #(
                     if (tpu_busy) begin
                         s_axil_bresp <= RESP_SLVERR;
                     end else if (eff_wstrb[0]) begin
-                        tpu_start     <= eff_wdata[0];
-                        tpu_relu_en   <= eff_wdata[1];
-                        tpu_shift_amt <= eff_wdata[7:4];
+                        tpu_start         <= eff_wdata[0];
+                        tpu_relu_en       <= eff_wdata[1];
+                        tpu_double_buf_en <= eff_wdata[2];
+                        tpu_shift_amt     <= eff_wdata[7:4];
                     end
                 end else if (eff_waddr >= 12'h040 && eff_waddr <= 12'h07C && eff_waddr[1:0] == 2'b00) begin
-                    // Matrix A[0..15] (INT8 in byte 0)
-                    if (tpu_busy) begin
+                    // Matrix A[0..15] (allowed while busy when Ping-Pong double_buf_en=1)
+                    if (tpu_busy && !tpu_double_buf_en) begin
                         s_axil_bresp <= RESP_SLVERR;
                     end else if (eff_wstrb[0]) begin
                         tpu_wr_en   <= 1'b1;
@@ -198,8 +210,8 @@ module tpu_axil_wrapper #(
                         tpu_wr_data <= eff_wdata;
                     end
                 end else if (eff_waddr >= 12'h080 && eff_waddr <= 12'h0BC && eff_waddr[1:0] == 2'b00) begin
-                    // Matrix B[0..15] (INT8 in byte 0)
-                    if (tpu_busy) begin
+                    // Matrix B[0..15] (allowed while busy when Ping-Pong double_buf_en=1)
+                    if (tpu_busy && !tpu_double_buf_en) begin
                         s_axil_bresp <= RESP_SLVERR;
                     end else if (eff_wstrb[0]) begin
                         tpu_wr_en   <= 1'b1;
@@ -209,14 +221,18 @@ module tpu_axil_wrapper #(
                     end
                 end else if (eff_waddr >= 12'h0C0 && eff_waddr <= 12'h0CC && eff_waddr[1:0] == 2'b00) begin
                     // Bias[0..3] (full 32-bit with per-byte WSTRB masking)
-                    if (tpu_busy) begin
+                    if (tpu_busy && !tpu_double_buf_en) begin
                         s_axil_bresp <= RESP_SLVERR;
                     end else if (|eff_wstrb) begin
-                        bias_shadow[bias_widx] <= bias_merged;
-                        tpu_wr_en              <= 1'b1;
-                        tpu_wr_sel             <= 2'd2;
-                        tpu_wr_idx             <= {2'b00, bias_widx};
-                        tpu_wr_data            <= bias_merged;
+                        if (!eff_bias_bank) begin
+                            bias_shadow0[bias_widx] <= bias_merged;
+                        end else begin
+                            bias_shadow1[bias_widx] <= bias_merged;
+                        end
+                        tpu_wr_en   <= 1'b1;
+                        tpu_wr_sel  <= 2'd2;
+                        tpu_wr_idx  <= {2'b00, bias_widx};
+                        tpu_wr_data <= bias_merged;
                     end
                 end else begin
                     s_axil_bresp <= RESP_SLVERR;
@@ -248,9 +264,9 @@ module tpu_axil_wrapper #(
                 s_axil_rresp  <= RESP_OKAY;
 
                 if (s_axil_araddr == 12'h000) begin
-                    s_axil_rdata <= {24'd0, tpu_shift_amt, 2'b00, tpu_relu_en, 1'b0};
+                    s_axil_rdata <= {24'd0, tpu_shift_amt, 1'b0, tpu_double_buf_en, tpu_relu_en, 1'b0};
                 end else if (s_axil_araddr == 12'h004) begin
-                    s_axil_rdata <= {30'd0, tpu_done, tpu_busy};
+                    s_axil_rdata <= {28'd0, tpu_wr_bank, tpu_active_bank, tpu_done, tpu_busy};
                 end else if (s_axil_araddr == 12'h008) begin
                     s_axil_rdata <= tpu_cycle_count;
                 end else if (s_axil_araddr == 12'h00C) begin

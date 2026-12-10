@@ -24,9 +24,12 @@ module tpu_top #(
     // Control & configuration
     input  wire                         start,
     input  wire                         relu_en,
+    input  wire                         double_buf_en,
     input  wire [3:0]                   shift_amt,
     output wire                         busy,
     output reg                          done,
+    output reg                          active_bank,
+    output reg                          wr_bank,
 
     // Matrix & bias load interface
     input  wire                         wr_en,
@@ -54,10 +57,18 @@ module tpu_top #(
     reg [1:0] state;
     reg [5:0] step_cnt;
 
-    // On-chip scratchpad buffers (packed for clean Verilog-2001 @* sensitivity)
-    reg [N*N*DATA_WIDTH-1:0] mat_a_flat;
-    reg [N*N*DATA_WIDTH-1:0] mat_b_flat;
-    reg signed [ACC_WIDTH-1:0] bias_mem [0:N-1];
+    // Ping-Pong double-buffered on-chip scratchpad (Bank 0 & Bank 1)
+    // Packed vectors guarantee clean Verilog-2001 @* sensitivity with zero warnings
+    reg [N*N*DATA_WIDTH-1:0]   mat_a_bank0;
+    reg [N*N*DATA_WIDTH-1:0]   mat_a_bank1;
+    reg [N*N*DATA_WIDTH-1:0]   mat_b_bank0;
+    reg [N*N*DATA_WIDTH-1:0]   mat_b_bank1;
+    reg signed [ACC_WIDTH-1:0] bias_bank0 [0:N-1];
+    reg signed [ACC_WIDTH-1:0] bias_bank1 [0:N-1];
+
+    wire [N*N*DATA_WIDTH-1:0]  active_mat_a = active_bank ? mat_a_bank1 : mat_a_bank0;
+    wire [N*N*DATA_WIDTH-1:0]  active_mat_b = active_bank ? mat_b_bank1 : mat_b_bank0;
+    wire                       eff_wr_bank  = double_buf_en ? wr_bank : 1'b0;
 
     // Systolic array control & data buses
     wire clear_acc = (state == S_CLEAR);
@@ -70,28 +81,40 @@ module tpu_top #(
     assign busy = (state == S_CLEAR) || (state == S_COMPUTE);
 
     // =========================================================================
-    // Scratchpad Write Logic
+    // Scratchpad Write Logic (Single-Buffer or Ping-Pong Shadow Bank)
     // =========================================================================
     integer k;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            mat_a_flat <= {(N*N*DATA_WIDTH){1'b0}};
-            mat_b_flat <= {(N*N*DATA_WIDTH){1'b0}};
+            mat_a_bank0 <= {(N*N*DATA_WIDTH){1'b0}};
+            mat_a_bank1 <= {(N*N*DATA_WIDTH){1'b0}};
+            mat_b_bank0 <= {(N*N*DATA_WIDTH){1'b0}};
+            mat_b_bank1 <= {(N*N*DATA_WIDTH){1'b0}};
             for (k = 0; k < N; k = k + 1) begin
-                bias_mem[k] <= {ACC_WIDTH{1'b0}};
+                bias_bank0[k] <= {ACC_WIDTH{1'b0}};
+                bias_bank1[k] <= {ACC_WIDTH{1'b0}};
             end
-        end else if (wr_en && !busy) begin
-            case (wr_sel)
-                2'd0: mat_a_flat[wr_idx*DATA_WIDTH +: DATA_WIDTH] <= wr_data[DATA_WIDTH-1:0];
-                2'd1: mat_b_flat[wr_idx*DATA_WIDTH +: DATA_WIDTH] <= wr_data[DATA_WIDTH-1:0];
-                2'd2: bias_mem[wr_idx[1:0]]                       <= wr_data;
-                default: ;
-            endcase
+        end else if (wr_en && (!busy || double_buf_en)) begin
+            if (!eff_wr_bank) begin
+                case (wr_sel)
+                    2'd0: mat_a_bank0[wr_idx*DATA_WIDTH +: DATA_WIDTH] <= wr_data[DATA_WIDTH-1:0];
+                    2'd1: mat_b_bank0[wr_idx*DATA_WIDTH +: DATA_WIDTH] <= wr_data[DATA_WIDTH-1:0];
+                    2'd2: bias_bank0[wr_idx[1:0]]                      <= wr_data;
+                    default: ;
+                endcase
+            end else begin
+                case (wr_sel)
+                    2'd0: mat_a_bank1[wr_idx*DATA_WIDTH +: DATA_WIDTH] <= wr_data[DATA_WIDTH-1:0];
+                    2'd1: mat_b_bank1[wr_idx*DATA_WIDTH +: DATA_WIDTH] <= wr_data[DATA_WIDTH-1:0];
+                    2'd2: bias_bank1[wr_idx[1:0]]                      <= wr_data;
+                    default: ;
+                endcase
+            end
         end
     end
 
     // =========================================================================
-    // Automatic Triangular Input Skewer
+    // Automatic Triangular Input Skewer (reads from active_bank)
     //   Row i receives A[i][t - i] when 0 <= (t - i) < N, else 0.
     //   Col j receives B[t - j][j] when 0 <= (t - j) < N, else 0.
     // =========================================================================
@@ -106,14 +129,14 @@ module tpu_top #(
                 a_col_idx = $signed({1'b0, step_cnt}) - r;
                 if (a_col_idx >= 0 && a_col_idx < N) begin
                     a_feed[r*DATA_WIDTH +: DATA_WIDTH] =
-                        mat_a_flat[(r*N + a_col_idx)*DATA_WIDTH +: DATA_WIDTH];
+                        active_mat_a[(r*N + a_col_idx)*DATA_WIDTH +: DATA_WIDTH];
                 end
             end
             for (c = 0; c < N; c = c + 1) begin
                 b_row_idx = $signed({1'b0, step_cnt}) - c;
                 if (b_row_idx >= 0 && b_row_idx < N) begin
                     b_feed[c*DATA_WIDTH +: DATA_WIDTH] =
-                        mat_b_flat[(b_row_idx*N + c)*DATA_WIDTH +: DATA_WIDTH];
+                        active_mat_b[(b_row_idx*N + c)*DATA_WIDTH +: DATA_WIDTH];
                 end
             end
         end
@@ -149,12 +172,15 @@ module tpu_top #(
                 assign c_raw_arr[gi*N + gj] =
                     c_vec[((gi*N + gj)+1)*ACC_WIDTH-1 : (gi*N + gj)*ACC_WIDTH];
 
+                wire signed [ACC_WIDTH-1:0] active_bias_col =
+                    active_bank ? bias_bank1[gj] : bias_bank0[gj];
+
                 post_proc #(
                     .ACC_WIDTH  (ACC_WIDTH),
                     .DATA_WIDTH (DATA_WIDTH)
                 ) u_post_proc (
                     .acc_in    (c_raw_arr[gi*N + gj]),
-                    .bias_in   (bias_mem[gj]),
+                    .bias_in   (active_bias_col),
                     .relu_en   (relu_en),
                     .shift_amt (shift_amt),
                     .quant_out (c_quant_arr[gi*N + gj])
@@ -174,6 +200,8 @@ module tpu_top #(
             state         <= S_IDLE;
             step_cnt      <= 6'd0;
             done          <= 1'b0;
+            active_bank   <= 1'b0;
+            wr_bank       <= 1'b0;
             cycle_count   <= 32'd0;
             mac_ops_count <= 32'd0;
         end else begin
@@ -182,6 +210,13 @@ module tpu_top #(
                     done     <= 1'b0;
                     step_cnt <= 6'd0;
                     if (start) begin
+                        if (double_buf_en) begin
+                            active_bank <= wr_bank;
+                            wr_bank     <= ~wr_bank;
+                        end else begin
+                            active_bank <= 1'b0;
+                            wr_bank     <= 1'b0;
+                        end
                         cycle_count <= 32'd0;
                         state       <= S_CLEAR;
                     end
@@ -207,6 +242,13 @@ module tpu_top #(
 
                 S_DONE: begin
                     if (start) begin
+                        if (double_buf_en) begin
+                            active_bank <= wr_bank;
+                            wr_bank     <= ~wr_bank;
+                        end else begin
+                            active_bank <= 1'b0;
+                            wr_bank     <= 1'b0;
+                        end
                         done        <= 1'b0;
                         cycle_count <= 32'd0;
                         state       <= S_CLEAR;
