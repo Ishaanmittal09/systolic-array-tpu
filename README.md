@@ -30,12 +30,12 @@ For every Processing Element $\text{PE}(i, j)$ to receive $A[i][k]$ and $B[k][j]
 
 ## AMBA AXI4-Lite Slave Interface (`rtl/tpu_axil_wrapper.v`)
 
-For SoC integration, `tpu_axil_wrapper` wraps `tpu_top` with a full 5-channel **AMBA AXI4-Lite** slave (`AW`, `W`, `B`, `AR`, `R`) supporting decoupled `AW`/`W` channel arrival, `BREADY`/`RREADY` backpressure stalls, and `OKAY`/`SLVERR` responses:
+For SoC integration, `tpu_axil_wrapper` wraps `tpu_top` with a full 5-channel **AMBA AXI4-Lite** slave (`AW`, `W`, `B`, `AR`, `R`) supporting decoupled `AW`/`W` channel arrival, 4-bit `WSTRB` byte-enable masking, `BREADY`/`RREADY` backpressure stalls, busy-state `SLVERR` protection, and **Ping-Pong double-buffered** overlapped loading:
 
 | Byte Address | Register | Access | Description |
 | :--- | :--- | :--- | :--- |
-| `0x000` | `CTRL` | R/W | `bit[0]` = `start` (W1P), `bit[1]` = `relu_en`, `bits[7:4]` = `shift_amt` |
-| `0x004` | `STATUS` | R | `bit[0]` = `busy`, `bit[1]` = `done` |
+| `0x000` | `CTRL` | R/W | `bit[0]` = `start` (W1P), `bit[1]` = `relu_en`, `bit[2]` = `double_buf_en` (Ping-Pong), `bits[7:4]` = `shift_amt` |
+| `0x004` | `STATUS` | R | `bit[0]` = `busy`, `bit[1]` = `done`, `bit[2]` = `active_bank`, `bit[3]` = `wr_bank` |
 | `0x008` | `CYCLE_CNT` | R | 32-bit compute cycle counter |
 | `0x00C` | `MAC_CNT` | R | 32-bit cumulative MAC ops counter |
 | `0x040–0x07C` | `MAT_A[0..15]` | W | Matrix `A` INT8 elements (row-major, word-aligned) |
@@ -56,17 +56,19 @@ systolic-array-tpu/
 │   ├── mac_pe.v            # Signed INT8xINT8->INT32 MAC Processing Element
 │   ├── systolic_array.v    # Parameterized NxN 2D systolic grid (Verilog generate)
 │   ├── post_proc.v         # Bias add + optional ReLU + arithmetic shift + INT8 clamp
-│   ├── tpu_top.v           # Top-level TPU: scratchpad, skewer, FSM, perf counters
-│   ├── tpu_axil_wrapper.v  # AMBA AXI4-Lite slave wrapper with decoupled AW/W channels
+│   ├── tpu_top.v           # Top-level TPU: Ping-Pong scratchpad, skewer, FSM, perf counters
+│   ├── tpu_axil_wrapper.v  # AMBA AXI4-Lite slave wrapper (WSTRB, busy SLVERR, Ping-Pong CSRs)
 │   ├── sync_2ff.v          # Parameterized 2-FF Clock Domain Crossing synchronizer
-│   └── async_fifo.v        # Dual-clock Gray-code Asynchronous CDC FIFO (Cliff Cummings)
+│   ├── async_fifo.v        # Dual-clock Gray-code Asynchronous CDC FIFO (Cliff Cummings)
+│   └── tpu_cdc_top.v       # Dual-clock CDC TPU bridge (Command + Result async FIFOs + sync_2ff)
 ├── scripts/
 │   └── gen_vectors.py      # Python golden reference model & hex vector generator
 ├── tb/
 │   ├── tb_post_proc.v      # Standalone post_proc unit testbench (12/12 checks)
-│   ├── tb_tpu_axil.v       # AXI4-Lite wrapper testbench (10/10 checks)
+│   ├── tb_tpu_axil.v       # AXI4-Lite wrapper testbench (21/21 checks)
 │   ├── tb_async_fifo.v     # Dual-clock CDC FIFO scoreboard testbench (7/7 checks)
-│   ├── tb_tpu_top.v        # Top-level golden-vector testbench (19/19 checks)
+│   ├── tb_tpu_cdc.v        # Dual-clock end-to-end CDC TPU testbench (6/6 checks)
+│   ├── tb_tpu_top.v        # Top-level golden-vector + Ping-Pong testbench (23/23 checks)
 │   └── golden_vectors.hex
 ├── Makefile                # One-command lint, unit/AXI/top-level tests, and wave targets
 └── README.md
@@ -83,11 +85,12 @@ Verified with Icarus Verilog (`iverilog -g2001 -Wall` lint + `iverilog -g2012 -W
 - **Test 3 — Neural-Net Post-Processing:** Positive saturation (`> 127 → +127`), biased/shifted exact value, ReLU zero-clamping, and negative saturation (`< -128 → -128`).
 - **Test 4 — 10 Randomized Golden Matrices:** 160 `INT32` + 160 quantized `INT8` outputs (320 element checks) verified **bit-exact** against Python, plus cumulative 768-MAC counter check.
 
-**Result:**
+**Result (69/69 checks passing):**
 - `tb_post_proc.v`: **`12/12 PASSED`** (Bias, ReLU, signed shifts `0..15`, INT8 saturation)
-- `tb_tpu_axil.v`: **`10/10 PASSED`** (decoupled `AW`/`W`, `BREADY`/`RREADY` stalls, end-to-end GEMM, `SLVERR`)
+- `tb_tpu_axil.v`: **`21/21 PASSED`** (decoupled `AW`/`W`, `WSTRB` byte-enables, `BREADY`/`RREADY` stalls, busy `SLVERR`, Ping-Pong overlap)
 - `tb_async_fifo.v`: **`7/7 PASSED`** (dual-clock non-harmonic 100 MHz ↔ 38.5 MHz Gray-code CDC streaming, full/empty bounds)
-- `tb_tpu_top.v`: **`19/19 PASSED`** (320+ Python golden-reference checks)
+- `tb_tpu_cdc.v`: **`6/6 PASSED`** (end-to-end dual-clock 100 MHz ↔ 38.5 MHz GEMM, back-to-back Ping-Pong streaming, result backpressure)
+- `tb_tpu_top.v`: **`23/23 PASSED`** (320+ Python golden-reference checks + Ping-Pong overlapped load/compute)
 - Strict Verilog-2001 lint (`make lint`): **0 warnings**, verified on every push via GitHub Actions CI.
 
 ---
