@@ -130,6 +130,37 @@ module tb_tpu_axil;
         end
     endtask
 
+    // Simultaneous AW+W write with explicit 4-bit WSTRB byte enables
+    task axil_write_strb;
+        input  [11:0] addr;
+        input  [31:0] data;
+        input  [3:0]  strb;
+        output [1:0]  resp_out;
+        begin
+            @(negedge aclk);
+            awaddr  = addr;
+            awvalid = 1'b1;
+            wdata   = data;
+            wstrb   = strb;
+            wvalid  = 1'b1;
+            bready  = 1'b1;
+
+            @(posedge aclk);
+            while (!(awready && wready)) @(posedge aclk);
+
+            @(negedge aclk);
+            awvalid = 1'b0;
+            wvalid  = 1'b0;
+
+            @(posedge aclk);
+            while (!bvalid) @(posedge aclk);
+            resp_out = bresp;
+
+            @(negedge aclk);
+            bready = 1'b0;
+        end
+    endtask
+
     // Decoupled write: AW arrives 2 cycles before W
     task axil_write_aw_first;
         input  [11:0] addr;
@@ -360,6 +391,46 @@ module tb_tpu_axil;
 
         axil_read(12'h3FC, 0, rd_val, resp);
         check(resp == RESP_SLVERR && rd_val == 32'hDEAD_BEEF, "Unmapped read returns SLVERR + 0xDEADBEEF");
+
+        // ---------------------------------------------------------------------
+        // Test 5: WSTRB Partial Byte-Enable Support on CTRL and 32-bit BIAS
+        // ---------------------------------------------------------------------
+        // Writing CTRL with wstrb=4'b1110 must NOT overwrite byte 0 (relu_en/shift_amt/start)
+        axil_write_strb(12'h000, 32'hFFFF_FF01, 4'b1110, resp);
+        axil_read(12'h000, 0, rd_val, resp);
+        check(resp == RESP_OKAY && rd_val == 32'h0000_0012, "CTRL wstrb=4'b1110 preserves byte 0 and does not start");
+
+        // Partial byte-enable update to BIAS[0]: currently 10 (0x0000_000A)
+        // Update byte 0 to 0x14 (+20) while leaving upper bytes untouched (0x000000)
+        axil_write_strb(12'h0C0, 32'hDEAD_BE14, 4'b0001, resp);
+        check(resp == RESP_OKAY, "BIAS[0] partial wstrb=4'b0001 write returns OKAY");
+        // Now C_RAW[0] = -120, BIAS[0] = +20 -> -100, with relu_en=1 -> 0; test on row 3 col 0:
+        // C_RAW[12] = 2*((12-6)*10) = +120, BIAS[0] = +20 -> 140 >>> 1 = 70
+        axil_read(12'h170, 0, rd_val, resp);
+        check(resp == RESP_OKAY && $signed(rd_val) == 32'sd70, "BIAS[0] partial WSTRB byte-0 merge reflected in C_QUANT[12]");
+
+        // ---------------------------------------------------------------------
+        // Test 6: BUSY SLVERR Protection (Single-Buffer Mode)
+        // ---------------------------------------------------------------------
+        // Trigger a new GEMM and immediately attempt CTRL + MAT_A writes while busy=1
+        axil_write(12'h000, 32'h0000_0013, 0, resp);
+        // Wait 1 cycle for tpu_top to enter S_CLEAR (busy=1)
+        @(posedge aclk);
+        axil_write(12'h000, 32'h0000_00F1, 0, resp);
+        check(resp == RESP_SLVERR, "CTRL write while TPU busy returns SLVERR");
+
+        axil_write(12'h040, 32'sd99, 0, resp);
+        check(resp == RESP_SLVERR, "MAT_A write while TPU busy returns SLVERR (single-buffer mode)");
+
+        // Poll until done and verify matrix A[0] was NOT corrupted by the rejected write
+        poll_cnt = 0;
+        rd_val   = 32'd0;
+        while (!rd_val[1] && poll_cnt < 50) begin
+            axil_read(12'h004, 0, rd_val, resp);
+            poll_cnt = poll_cnt + 1;
+        end
+        axil_read(12'h100, 0, rd_val, resp);
+        check($signed(rd_val) == -32'sd120, "Active GEMM output uncorrupted after rejected busy writes");
 
         $display("Results: %0d passed, %0d failed.", pass_cnt, fail_cnt);
         if (fail_cnt != 0) begin
