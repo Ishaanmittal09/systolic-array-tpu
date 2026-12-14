@@ -61,7 +61,8 @@ systolic-array-tpu/
 │   ├── sync_2ff.v          # Parameterized 2-FF Clock Domain Crossing synchronizer
 │   ├── async_fifo.v        # Dual-clock Gray-code Asynchronous CDC FIFO (Cliff Cummings)
 │   ├── tpu_cdc_top.v       # Dual-clock CDC TPU bridge (Command + Result async FIFOs + sync_2ff)
-│   └── tpu_dma_engine.v    # Descriptor-driven burst DMA engine (SRAM <-> tpu_cdc_top + IRQ)
+│   ├── tpu_dma_engine.v    # Descriptor-driven burst DMA engine (SRAM <-> tpu_cdc_top + IRQ)
+│   └── tpu_axil_cdc_top.v  # Complete Dual-Clock SoC top (AXI4-Lite + DMA on aclk <-> TPU on tpu_clk)
 ├── scripts/
 │   └── gen_vectors.py      # Python golden reference model & hex vector generator
 ├── tb/
@@ -70,6 +71,7 @@ systolic-array-tpu/
 │   ├── tb_async_fifo.v     # Dual-clock CDC FIFO scoreboard testbench (7/7 checks)
 │   ├── tb_tpu_cdc.v        # Dual-clock end-to-end CDC TPU testbench (6/6 checks)
 │   ├── tb_tpu_dma.v        # End-to-end DMA + dual-clock CDC TPU testbench (7/7 checks)
+│   ├── tb_tpu_axil_cdc.v   # Dual-clock AXI4-Lite + DMA SoC top testbench (7/7 checks)
 │   ├── tb_tpu_top.v        # Top-level golden-vector + Ping-Pong testbench (23/23 checks)
 │   └── golden_vectors.hex
 ├── Makefile                # One-command lint, unit/AXI/top-level tests, and wave targets
@@ -87,12 +89,13 @@ Verified with Icarus Verilog (`iverilog -g2001 -Wall` lint + `iverilog -g2012 -W
 - **Test 3 — Neural-Net Post-Processing:** Positive saturation (`> 127 → +127`), biased/shifted exact value, ReLU zero-clamping, and negative saturation (`< -128 → -128`).
 - **Test 4 — 10 Randomized Golden Matrices:** 160 `INT32` + 160 quantized `INT8` outputs (320 element checks) verified **bit-exact** against Python, plus cumulative 768-MAC counter check.
 
-**Result (76/76 checks passing):**
+**Result (83/83 checks passing):**
 - `tb_post_proc.v`: **`12/12 PASSED`** (Bias, ReLU, signed shifts `0..15`, INT8 saturation)
 - `tb_tpu_axil.v`: **`21/21 PASSED`** (decoupled `AW`/`W`, `WSTRB` byte-enables, `BREADY`/`RREADY` stalls, busy `SLVERR`, Ping-Pong overlap)
 - `tb_async_fifo.v`: **`7/7 PASSED`** (dual-clock non-harmonic 100 MHz ↔ 38.5 MHz Gray-code CDC streaming, full/empty bounds)
 - `tb_tpu_cdc.v`: **`6/6 PASSED`** (end-to-end dual-clock 100 MHz ↔ 38.5 MHz GEMM, back-to-back Ping-Pong streaming, result backpressure)
 - `tb_tpu_dma.v`: **`7/7 PASSED`** (autonomous descriptor-driven burst DMA + dual-writeback + 1-cycle IRQ + memory wait-state/backpressure stalls)
+- `tb_tpu_axil_cdc.v`: **`7/7 PASSED`** (full Dual-Clock SoC: AXI4-Lite + DMA on 100 MHz `aclk` ↔ TPU core on 62.5 MHz `tpu_clk`, `WSTRB`, busy `SLVERR`, IRQ)
 - `tb_tpu_top.v`: **`23/23 PASSED`** (320+ Python golden-reference checks + Ping-Pong overlapped load/compute)
 - Strict Verilog-2001 lint (`make lint`): **0 warnings**, verified on every push via GitHub Actions CI.
 
