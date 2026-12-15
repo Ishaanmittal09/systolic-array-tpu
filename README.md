@@ -1,19 +1,40 @@
 # 4×4 INT8 Systolic Array Mini-TPU (Verilog RTL)
 
-A **synthesizable, parameterized 4×4 INT8 Output-Stationary Systolic Array AI Accelerator (Mini-TPU)** designed from scratch in Verilog-2001 RTL, featuring hardware triangular input skewing, signed `INT8 × INT8 → INT32` MAC processing elements, neural-network post-processing (**Bias + ReLU + Saturating INT8 Requantization**), hardware performance counters, and bit-exact verification against a Python golden reference model.
+[![RTL Simulation CI](https://github.com/Ishaanmittal09/systolic-array-tpu/actions/workflows/ci.yml/badge.svg)](https://github.com/Ishaanmittal09/systolic-array-tpu/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+A **synthesizable, parameterized 4×4 INT8 Output-Stationary Systolic Array AI Accelerator SoC (Mini-TPU)** designed from scratch in Verilog-2001 RTL, featuring a **Ping-Pong double-buffered scratchpad**, hardware triangular input skewing, signed `INT8 × INT8 → INT32` MAC processing elements, neural-network post-processing (**Bias + ReLU + Saturating INT8 Requantization**), an **AMBA AXI4-Lite control plane** (`WSTRB`, busy `SLVERR`), a **descriptor-driven burst DMA engine**, and **dual-clock Gray-code Asynchronous CDC FIFOs** (`aclk` ↔ `tpu_clk`), verified bit-exact across **83/83 checks** against a Python golden reference model.
 
 ---
 
-## Architecture Overview
+## Dual-Clock SoC Architecture (`rtl/tpu_axil_cdc_top.v`)
 
 ```mermaid
 flowchart LR
-    MEM["On-Chip Scratchpad<br/>(Matrix A, Matrix B, Bias)"] --> SKEW["Hardware Triangular<br/>Input Skewer"]
-    SKEW -->|"A[i][t-i] (East)<br/>B[t-j][j] (South)"| SA["4x4 Systolic Array<br/>(16 Signed INT8 MAC PEs)"]
-    SA -->|"16 x INT32 Accumulators"| PP["Post-Processing Unit<br/>(Bias + ReLU + Shift + INT8 Clamp)"]
-    CTRL["TPU Control FSM<br/>+ Perf Counters"] -.-> SKEW
-    CTRL -.-> SA
-    PP --> OUT["Readback Interface<br/>(INT32 Raw & INT8 Quantized)"]
+    subgraph BUS["Host / Memory Clock Domain (aclk)"]
+        CPU["Host CPU<br/>(AMBA AXI4-Lite)"] --> CSR["AXI4-Lite CSRs<br/>(WSTRB + Busy SLVERR)"]
+        CSR --> DMA["Burst DMA Engine<br/>(tpu_dma_engine)"]
+        SRAM["External SRAM<br/>(A, B, Bias, Outputs)"] <--> DMA
+    end
+
+    subgraph CDC["Asynchronous CDC Bridge (tpu_cdc_top)"]
+        CFIFO["Command Async FIFO<br/>(Gray-Code, aclk -> tpu_clk)"]
+        RFIFO["Result Async FIFO<br/>(Gray-Code, tpu_clk -> aclk)"]
+        SYNC["2-FF Synchronizer<br/>(tpu_busy_sync)"]
+    end
+
+    subgraph TPU["Compute Clock Domain (tpu_clk)"]
+        PPBUF["Ping-Pong Scratchpad<br/>(Bank 0 / Bank 1)"] --> SKEW["Triangular<br/>Input Skewer"]
+        SKEW --> SA["4x4 Systolic Array<br/>(16 INT8 MAC PEs)"]
+        SA --> PP["Post-Processing<br/>(Bias + ReLU + Shift + Clamp)"]
+    end
+
+    DMA -->|"cmd_valid/ready"| CFIFO
+    CFIFO --> PPBUF
+    PP --> RFIFO
+    RFIFO -->|"res_valid/ready"| DMA
+    TPU -.->|"tpu_busy"| SYNC
+    SYNC -.-> CSR
 ```
 
 ### Why a Systolic Array?
@@ -43,6 +64,21 @@ For SoC integration, `tpu_axil_wrapper` wraps `tpu_top` with a full 5-channel **
 | `0x0C0–0x0CC` | `BIAS[0..3]` | W | Per-column INT32 bias vector |
 | `0x100–0x13C` | `C_RAW[0..15]` | R | Raw INT32 accumulator outputs |
 | `0x140–0x17C` | `C_QUANT[0..15]` | R | Sign-extended INT8 post-processed outputs |
+
+### Dual-Clock AXI4-Lite + DMA SoC Register Map (`rtl/tpu_axil_cdc_top.v`)
+
+For full dual-clock SoC operation (`aclk` independent of `tpu_clk`), the CPU programs DMA descriptors once and receives a 1-cycle `dma_irq` on completion:
+
+| Byte Address | Register | Access | Description |
+| :--- | :--- | :--- | :--- |
+| `0x000` | `DMA_CTRL` | R/W | `bit[0]` = `start` (W1P), `bit[1]` = `relu_en`, `bit[2]` = `double_buf_en`, `bit[3]` = `store_quant`, `bits[7:4]` = `shift_amt` |
+| `0x004` | `DMA_STATUS` | R | `bit[0]` = `dma_busy`, `bit[1]` = `dma_done`, `bit[2]` = `tpu_busy_sync` |
+| `0x008` | `DMA_BEATS` | R | 32-bit total memory beats transferred (68 dual-writeback / 52 raw-only) |
+| `0x010` | `SRC_A_BASE` | R/W | Matrix `A` word base address in external memory |
+| `0x014` | `SRC_B_BASE` | R/W | Matrix `B` word base address in external memory |
+| `0x018` | `SRC_BIAS_BASE` | R/W | Bias vector word base address in external memory |
+| `0x01C` | `DST_RAW_BASE` | R/W | Raw INT32 output destination base address |
+| `0x020` | `DST_QUANT_BASE` | R/W | Quantized INT8 output destination base address |
 
 ---
 
@@ -104,8 +140,17 @@ Verified with Icarus Verilog (`iverilog -g2001 -Wall` lint + `iverilog -g2012 -W
 ## Quick Start
 
 ```bash
-# Run all testbenches (post_proc unit + AXI4-Lite wrapper + top-level golden suite)
+# Run all 7 verification suites (83/83 checks)
 make test
+
+# Run individual targeted suites
+make sim_post_proc   # Post-processing unit tests (12/12)
+make sim_axil        # Direct AXI4-Lite wrapper + WSTRB + SLVERR + Ping-Pong (21/21)
+make sim_cdc         # Standalone Gray-code Async CDC FIFO scoreboard (7/7)
+make sim_tpu_cdc     # Dual-clock CDC TPU bridge (6/6)
+make sim_dma         # Autonomous burst DMA + CDC TPU (7/7)
+make sim_axil_cdc    # Full Dual-Clock AXI4-Lite + DMA SoC top (7/7)
+make sim             # Top-level Python golden vectors + Ping-Pong (23/23)
 
 # Run strict Verilog-2001 RTL lint check (zero warnings)
 make lint
@@ -116,3 +161,9 @@ make wave
 # Clean build artifacts
 make clean
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
