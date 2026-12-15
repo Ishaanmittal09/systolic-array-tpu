@@ -3,7 +3,7 @@
 [![RTL Simulation CI](https://github.com/Ishaanmittal09/systolic-array-tpu/actions/workflows/ci.yml/badge.svg)](https://github.com/Ishaanmittal09/systolic-array-tpu/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A **synthesizable, parameterized 4×4 INT8 Output-Stationary Systolic Array AI Accelerator SoC (Mini-TPU)** designed from scratch in Verilog-2001 RTL, featuring a **Ping-Pong double-buffered scratchpad**, hardware triangular input skewing, signed `INT8 × INT8 → INT32` MAC processing elements, neural-network post-processing (**Bias + ReLU + Saturating INT8 Requantization**), an **AMBA AXI4-Lite control plane** (`WSTRB`, busy `SLVERR`), a **descriptor-driven burst DMA engine**, and **dual-clock Gray-code Asynchronous CDC FIFOs** (`aclk` ↔ `tpu_clk`), verified bit-exact across **83/83 checks** against a Python golden reference model.
+A **synthesizable, parameterized 4×4 INT8 Output-Stationary Systolic Array AI Accelerator SoC (Mini-TPU)** designed from scratch in Verilog-2001 RTL, featuring a **Ping-Pong double-buffered scratchpad**, hardware triangular input skewing, signed `INT8 × INT8 → INT32` MAC processing elements, overflow-safe 33-bit neural-network post-processing (**Bias + ReLU + Saturating INT8 Requantization**), an **AMBA AXI4-Lite control plane** (`WSTRB`, busy `SLVERR`), a **descriptor-driven burst DMA engine**, and **dual-clock Gray-code Asynchronous CDC FIFOs** (`aclk` ↔ `tpu_clk`), verified bit-exact across **91/91 checks** against a Python golden reference model.
 
 ---
 
@@ -40,7 +40,7 @@ flowchart LR
 ### Why a Systolic Array?
 - **High Arithmetic Intensity:** Only $2N$ edge inputs (`A` rows + `B` columns) are read per cycle to feed $N^2$ parallel MAC units—maximizing data reuse and avoiding memory-bandwidth bottlenecks.
 - **Local Neighbor-Only Wiring:** Each PE communicates strictly with its East and South neighbors (`a_out`, `b_out`), eliminating global fanout bottlenecks and enabling high clock frequencies ($f_{\max}$).
-- **Deterministic Latency:** An $N \times N$ matrix multiplication completes in exactly **$3N - 2 = 10$ systolic compute cycles** (+ 1 clear cycle = **11 cycles total** for 64 MACs = 128 OPs; **3.2 GOPS peak** at 100 MHz).
+- **Deterministic Latency:** An $N \times N$ matrix multiplication completes in exactly **$3N - 2 = 10$ systolic compute cycles** (+ 1 clear cycle = **11 cycles total** for 64 MACs = 128 OPs; **3.2 GOPS theoretical systolic compute peak** at 100 MHz, excluding host/DMA load-store overhead).
 
 ### Automatic Input Skewing
 For every Processing Element $\text{PE}(i, j)$ to receive $A[i][k]$ and $B[k][j]$ on the exact same clock cycle $t = i + j + k$:
@@ -107,7 +107,7 @@ systolic-array-tpu/
 │   ├── sta_tpu.tcl         # OpenSTA timing analysis script
 │   └── run_synth.sh        # One-command Docker (openroad/orfs) synthesis runner
 ├── tb/
-│   ├── tb_post_proc.v      # Standalone post_proc unit testbench (12/12 checks)
+│   ├── tb_post_proc.v      # Standalone post_proc unit testbench (20/20 checks)
 │   ├── tb_tpu_axil.v       # AXI4-Lite wrapper testbench (21/21 checks)
 │   ├── tb_async_fifo.v     # Dual-clock CDC FIFO scoreboard testbench (7/7 checks)
 │   ├── tb_tpu_cdc.v        # Dual-clock end-to-end CDC TPU testbench (6/6 checks)
@@ -130,8 +130,8 @@ Verified with Icarus Verilog (`iverilog -g2001 -Wall` lint + `iverilog -g2012 -W
 - **Test 3 — Neural-Net Post-Processing:** Positive saturation (`> 127 → +127`), biased/shifted exact value, ReLU zero-clamping, and negative saturation (`< -128 → -128`).
 - **Test 4 — 10 Randomized Golden Matrices:** 160 `INT32` + 160 quantized `INT8` outputs (320 element checks) verified **bit-exact** against Python, plus cumulative 768-MAC counter check.
 
-**Result (83/83 checks passing):**
-- `tb_post_proc.v`: **`12/12 PASSED`** (Bias, ReLU, signed shifts `0..15`, INT8 saturation)
+**Result (91/91 checks passing):**
+- `tb_post_proc.v`: **`20/20 PASSED`** (33-bit widened Bias, ReLU, signed shifts `0..15`, INT8 saturation, `INT32_MAX`/`INT32_MIN` overflow corners)
 - `tb_tpu_axil.v`: **`21/21 PASSED`** (decoupled `AW`/`W`, `WSTRB` byte-enables, `BREADY`/`RREADY` stalls, busy `SLVERR`, Ping-Pong overlap)
 - `tb_async_fifo.v`: **`7/7 PASSED`** (dual-clock non-harmonic 100 MHz ↔ 38.5 MHz Gray-code CDC streaming, full/empty bounds)
 - `tb_tpu_cdc.v`: **`6/6 PASSED`** (end-to-end dual-clock 100 MHz ↔ 38.5 MHz GEMM, back-to-back Ping-Pong streaming, result backpressure)
@@ -144,7 +144,7 @@ Verified with Icarus Verilog (`iverilog -g2001 -Wall` lint + `iverilog -g2012 -W
 
 ## Synthesis & Area Results (`synth/`)
 
-Synthesized cleanly with **Yosys 0.68+post** (via `openroad/orfs:latest`) — reproduce with `bash synth/run_synth.sh`.
+Post-synthesis resource and cell-area estimates captured with **Yosys 0.68+post** (via `openroad/orfs:latest`, snapshot at commit `aa1df48`, prior to the 1-bit `post_proc` adder widening; post-P&R timing closure not yet run) — reproduce with `bash synth/run_synth.sh`.
 
 ### Xilinx 7-Series (Artix-7 / `xc7`) FPGA Utilization
 
@@ -160,21 +160,21 @@ Synthesized cleanly with **Yosys 0.68+post** (via `openroad/orfs:latest`) — re
 
 | Module | Standard Cells | Chip Area ($\mu\text{m}^2$) | Share |
 | :--- | :---: | :---: | :---: |
-| `systolic_array` (16 × `mac_pe`) | 12,496 | 16,700 | 52.1% |
-| `post_proc` (16 × Bias+ReLU+Clamp) | 5,600 | 7,320 | 22.9% |
-| `tpu_top` local (Ping-Pong + Skewer + FSM) | 3,797 | 8,049 | 25.1% |
-| **Total (`tpu_top`, 1,605 `DFFR_X1` FFs)** | **21,893** | **32,031.45 $\mu\text{m}^2$ (`0.032 mm²`)** | **100%** |
+| `systolic_array` (16 × `mac_pe` @ 1,041.66 $\mu\text{m}^2$) | 12,496 | 16,666.50 | 52.0% |
+| `post_proc` (16 × Bias+ReLU+Clamp @ 457.25 $\mu\text{m}^2$) | 5,600 | 7,316.06 | 22.8% |
+| `tpu_top` local (Ping-Pong + Skewer + FSM) | 3,797 | 8,048.89 | 25.1% |
+| **Total (`tpu_top`, 1,605 `DFFR_X1` FFs)** | **21,893** | **32,031.45 $\mu\text{m}^2$ (`0.032 mm²`)** | **100.0%** |
 
 ---
 
 ## Quick Start
 
 ```bash
-# Run all 7 verification suites (83/83 checks)
+# Run all 7 verification suites (91/91 checks)
 make test
 
 # Run individual targeted suites
-make sim_post_proc   # Post-processing unit tests (12/12)
+make sim_post_proc   # Post-processing unit tests (20/20)
 make sim_axil        # Direct AXI4-Lite wrapper + WSTRB + SLVERR + Ping-Pong (21/21)
 make sim_cdc         # Standalone Gray-code Async CDC FIFO scoreboard (7/7)
 make sim_tpu_cdc     # Dual-clock CDC TPU bridge (6/6)
