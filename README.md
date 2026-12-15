@@ -101,6 +101,11 @@ systolic-array-tpu/
 │   └── tpu_axil_cdc_top.v  # Complete Dual-Clock SoC top (AXI4-Lite + DMA on aclk <-> TPU on tpu_clk)
 ├── scripts/
 │   └── gen_vectors.py      # Python golden reference model & hex vector generator
+├── synth/
+│   ├── synth_xc7.ys        # Yosys Xilinx 7-Series (Artix-7 / xc7) FPGA synthesis
+│   ├── synth_asic.ys       # Yosys Nangate45 (45nm) ASIC standard-cell synthesis
+│   ├── sta_tpu.tcl         # OpenSTA timing analysis script
+│   └── run_synth.sh        # One-command Docker (openroad/orfs) synthesis runner
 ├── tb/
 │   ├── tb_post_proc.v      # Standalone post_proc unit testbench (12/12 checks)
 │   ├── tb_tpu_axil.v       # AXI4-Lite wrapper testbench (21/21 checks)
@@ -134,6 +139,31 @@ Verified with Icarus Verilog (`iverilog -g2001 -Wall` lint + `iverilog -g2012 -W
 - `tb_tpu_axil_cdc.v`: **`7/7 PASSED`** (full Dual-Clock SoC: AXI4-Lite + DMA on 100 MHz `aclk` ↔ TPU core on 62.5 MHz `tpu_clk`, `WSTRB`, busy `SLVERR`, IRQ)
 - `tb_tpu_top.v`: **`23/23 PASSED`** (320+ Python golden-reference checks + Ping-Pong overlapped load/compute)
 - Strict Verilog-2001 lint (`make lint`): **0 warnings**, verified on every push via GitHub Actions CI.
+
+---
+
+## Synthesis & Area Results (`synth/`)
+
+Synthesized cleanly with **Yosys 0.68+post** (via `openroad/orfs:latest`) — reproduce with `bash synth/run_synth.sh`.
+
+### Xilinx 7-Series (Artix-7 / `xc7`) FPGA Utilization
+
+| Design Target | DSP48E1 | LUTs (LUT1–LUT6) | Flip-Flops (FDCE/FDPE) | CARRY4 | Distributed RAM (`RAM32M`) | Clock Buffers (`BUFG`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`tpu_top`** (4×4 Compute Core + Ping-Pong) | **16** | 6,333 | 1,607 | 227 | 0 | 1 (`clk`) |
+| **`tpu_axil_cdc_top`** (Full Dual-Clock AXI4-Lite + DMA + CDC SoC) | **16** | 6,337 | 2,042 | 261 | **15** | **2** (`aclk`, `tpu_clk`) |
+
+- **Exact 1:1 DSP Inference:** All 16 signed `INT8 × INT8 → INT32` MAC PEs map cleanly to **16 `DSP48E1`** slices.
+- **Automatic Distributed SRAM Inference:** Both 32-entry dual-clock Gray-code `async_fifo` buffers map cleanly to **15 `RAM32M`** primitives across **2 independent clock domains (`BUFG`)**.
+
+### Nangate45 (45nm) ASIC Standard-Cell Area (`tpu_top`)
+
+| Module | Standard Cells | Chip Area ($\mu\text{m}^2$) | Share |
+| :--- | :---: | :---: | :---: |
+| `systolic_array` (16 × `mac_pe`) | 12,496 | 16,700 | 52.1% |
+| `post_proc` (16 × Bias+ReLU+Clamp) | 5,600 | 7,320 | 22.9% |
+| `tpu_top` local (Ping-Pong + Skewer + FSM) | 3,797 | 8,049 | 25.1% |
+| **Total (`tpu_top`, 1,605 `DFFR_X1` FFs)** | **21,893** | **32,031.45 $\mu\text{m}^2$ (`0.032 mm²`)** | **100%** |
 
 ---
 
