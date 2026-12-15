@@ -73,6 +73,16 @@ module tb_post_proc;
         check_case(32'sd65536, 32'sd0,  1'b1, 4'd8,  8'sd127,  "Shift then saturate (256 -> +127)");
         check_case(32'sd32768, 32'sd0,  1'b1, 4'd15, 8'sd1,    "Max shift_amt=15 (32768 >>> 15 = 1)");
 
+        // 5. Widened 33-bit bias addition: INT32_MAX / INT32_MIN overflow corners
+        check_case(32'sh7FFF_FFFF,  32'sd1,        1'b1, 4'd0,  8'sd127, "INT32_MAX + 1 (ReLU on) saturates to +127");
+        check_case(32'sh7FFF_FFFF,  32'sd1,        1'b0, 4'd0,  8'sd127, "INT32_MAX + 1 (ReLU off) saturates to +127");
+        check_case(32'sh7FFF_FFFF,  32'sh7FFF_FFFF,1'b1, 4'd15, 8'sd127, "INT32_MAX + INT32_MAX >>> 15 saturates to +127");
+        check_case(32'sh8000_0000, -32'sd1,        1'b1, 4'd0,  8'sd0,   "INT32_MIN - 1 (ReLU on) clamps to 0");
+        check_case(32'sh8000_0000, -32'sd1,        1'b0, 4'd0, -8'sd128, "INT32_MIN - 1 (ReLU off) saturates to -128");
+        check_case(32'sh8000_0000,  32'sh8000_0000,1'b0, 4'd15,-8'sd128, "INT32_MIN + INT32_MIN >>> 15 saturates to -128");
+        check_case(32'sh7FFF_FFFF,  32'sh8000_0000,1'b0, 4'd0, -8'sd1,   "INT32_MAX + INT32_MIN exact cancellation (-1)");
+        check_case(32'sh7FFF_FFFF,  32'sh8000_0000,1'b1, 4'd0,  8'sd0,   "INT32_MAX + INT32_MIN with ReLU clamps to 0");
+
         $display("Results: %0d passed, %0d failed.", pass_cnt, fail_cnt);
         if (fail_cnt != 0) begin
             $fatal(1, "post_proc unit test failed!");
