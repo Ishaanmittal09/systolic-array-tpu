@@ -1,10 +1,14 @@
 // =============================================================================
 // Module: post_proc
 // Description: Neural-Network Post-Processing Unit (Bias + ReLU + Requantize).
-//              1. Adds signed INT32 bias to INT32 accumulator.
-//              2. Optionally applies ReLU (clamps negative values to 0).
-//              3. Applies arithmetic right shift by shift_amt (0..15).
-//              4. Saturates result to signed INT8 range [-128, 127].
+//
+// Exact Arithmetic Semantics (matches Python golden model):
+//   1. Sign-extends acc_in and bias_in to (ACC_WIDTH + 1) bits (33 bits) and
+//      computes biased = acc_in + bias_in with zero two's-complement overflow
+//      across the entire signed INT32 range [-2^31, 2^31 - 1].
+//   2. Optional ReLU: if relu_en && (biased < 0), clamps to 0.
+//   3. Signed arithmetic right shift (>>> shift_amt, 0..15; floor toward -inf).
+//   4. Saturates result to signed INT8 range [-128, +127].
 // =============================================================================
 `timescale 1ns/1ps
 
@@ -18,12 +22,15 @@ module post_proc #(
     input  wire [3:0]                   shift_amt,
     output reg  signed [DATA_WIDTH-1:0] quant_out
 );
-    wire signed [ACC_WIDTH-1:0] biased  = acc_in + bias_in;
-    wire signed [ACC_WIDTH-1:0] act_val = (relu_en && biased[ACC_WIDTH-1]) ? {ACC_WIDTH{1'b0}} : biased;
-    wire signed [ACC_WIDTH-1:0] shifted = act_val >>> shift_amt;
+    // Widened (ACC_WIDTH + 1)-bit signed datapath prevents INT32 + INT32 wraparound
+    wire signed [ACC_WIDTH:0] acc_ext  = {acc_in[ACC_WIDTH-1], acc_in};
+    wire signed [ACC_WIDTH:0] bias_ext = {bias_in[ACC_WIDTH-1], bias_in};
+    wire signed [ACC_WIDTH:0] biased   = acc_ext + bias_ext;
+    wire signed [ACC_WIDTH:0] act_val  = (relu_en && biased[ACC_WIDTH]) ? {(ACC_WIDTH+1){1'b0}} : biased;
+    wire signed [ACC_WIDTH:0] shifted  = act_val >>> shift_amt;
 
-    localparam signed [ACC_WIDTH-1:0] MAX_INT8 =  32'sd127;
-    localparam signed [ACC_WIDTH-1:0] MIN_INT8 = -32'sd128;
+    localparam signed [ACC_WIDTH:0] MAX_INT8 =  33'sd127;
+    localparam signed [ACC_WIDTH:0] MIN_INT8 = -33'sd128;
 
     always @(*) begin
         if (shifted > MAX_INT8) begin
