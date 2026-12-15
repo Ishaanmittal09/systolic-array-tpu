@@ -1,0 +1,18 @@
+# =============================================================================
+# Yosys Synthesis Script: Xilinx 7-Series (Artix-7 / xc7) FPGA Utilization
+# Synthesizes both tpu_top (compute core) and tpu_axil_cdc_top (full dual-clock
+# AXI4-Lite + DMA + CDC SoC) and prints exact LUT/FF/DSP/CARRY4 statistics.
+# =============================================================================
+
+# --- 1. Core Compute Engine: tpu_top ---
+read_verilog rtl/mac_pe.v rtl/systolic_array.v rtl/post_proc.v rtl/tpu_top.v
+synth_xilinx -family xc7 -top tpu_top
+stat -width
+
+# --- 2. Full Dual-Clock SoC: tpu_axil_cdc_top ---
+design -reset
+read_verilog rtl/mac_pe.v rtl/systolic_array.v rtl/post_proc.v rtl/tpu_top.v \
+             rtl/sync_2ff.v rtl/async_fifo.v rtl/tpu_cdc_top.v \
+             rtl/tpu_dma_engine.v rtl/tpu_axil_cdc_top.v
+synth_xilinx -family xc7 -top tpu_axil_cdc_top
+stat -width

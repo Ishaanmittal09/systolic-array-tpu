@@ -1,0 +1,15 @@
+# =============================================================================
+# Yosys ASIC Synthesis Script: Nangate45 (45nm Open Cell Library)
+# Synthesizes tpu_top to Nangate45 standard cells, prints gate-level area
+# statistics, and writes a mapped netlist for OpenSTA static timing analysis.
+# =============================================================================
+
+read_verilog rtl/mac_pe.v rtl/systolic_array.v rtl/post_proc.v rtl/tpu_top.v
+hierarchy -check -top tpu_top
+proc; opt; fsm; opt; memory; opt
+techmap; opt
+dfflibmap -liberty /OpenROAD-flow-scripts/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib
+abc -liberty /OpenROAD-flow-scripts/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib -D 2500
+clean
+stat -liberty /OpenROAD-flow-scripts/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib
+write_verilog -noattr /tmp/tpu_top_nangate45.v
