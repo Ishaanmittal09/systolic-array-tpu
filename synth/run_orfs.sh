@@ -17,15 +17,31 @@ $DOCKER_BIN run --rm \
     -v "$REPO_DIR:/work" \
     -v "$ORFS_FLOW:/OpenROAD-flow-scripts/flow" \
     openroad/orfs:latest \
-    bash -lc "source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow && \
-              make DESIGN_CONFIG=/work/synth/orfs_nangate45/config.mk clean_all && \
-              make DESIGN_CONFIG=/work/synth/orfs_nangate45/config.mk && \
-              cp -f reports/nangate45/systolic_tpu/base/synth_stat.txt /work/synth/reports/orfs_nangate45/ 2>/dev/null || true && \
-              cp -f logs/nangate45/systolic_tpu/base/6_report.json /work/synth/reports/orfs_nangate45/ 2>/dev/null || true && \
-              cp -f logs/nangate45/systolic_tpu/base/6_report.log /work/synth/reports/orfs_nangate45/ 2>/dev/null || true && \
-              cp -f reports/nangate45/systolic_tpu/base/6_finish.rpt /work/synth/reports/orfs_nangate45/ 2>/dev/null || true && \
-              ls -lh results/nangate45/systolic_tpu/base/6_final.gds" \
-    | tee "$OUT_DIR/orfs_run.log"
+    bash -lc '
+        set -euo pipefail
+        source /OpenROAD-flow-scripts/env.sh
+        cd /OpenROAD-flow-scripts/flow
+
+        # 1. Fail hard if clean or full RTL-to-GDS flow fails
+        make DESIGN_CONFIG=/work/synth/orfs_nangate45/config.mk clean_all
+        make DESIGN_CONFIG=/work/synth/orfs_nangate45/config.mk
+
+        # 2. Require mandatory final GDS and signoff report to exist
+        test -s results/nangate45/systolic_tpu/base/6_final.gds
+        test -s logs/nangate45/systolic_tpu/base/6_report.json
+        ls -lh results/nangate45/systolic_tpu/base/6_final.gds
+
+        # 3. Copy signoff & optional reports only after flow succeeds
+        cp -f logs/nangate45/systolic_tpu/base/6_report.json /work/synth/reports/orfs_nangate45/
+        for rpt in \
+            reports/nangate45/systolic_tpu/base/synth_stat.txt \
+            reports/nangate45/systolic_tpu/base/6_finish.rpt \
+            logs/nangate45/systolic_tpu/base/6_report.log; do
+            if [ -f "$rpt" ]; then
+                cp -f "$rpt" /work/synth/reports/orfs_nangate45/
+            fi
+        done
+    ' | tee "$OUT_DIR/orfs_run.log"
 
 echo "Done! Post-route reports copied to: $OUT_DIR"
 ls -lh "$OUT_DIR"
