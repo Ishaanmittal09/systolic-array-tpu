@@ -102,10 +102,13 @@ systolic-array-tpu/
 ├── scripts/
 │   └── gen_vectors.py      # Python golden reference model & hex vector generator
 ├── synth/
+│   ├── orfs_nangate45/
+│   │   ├── config.mk       # OpenROAD-flow-scripts Nangate45 RTL-to-GDS config
+│   │   └── constraint.sdc  # 333.3 MHz (3.0 ns) clock & I/O timing constraints
 │   ├── synth_xc7.ys        # Yosys Xilinx 7-Series (Artix-7 / xc7) FPGA synthesis
-│   ├── synth_asic.ys       # Yosys Nangate45 (45nm) ASIC standard-cell synthesis
-│   ├── sta_tpu.tcl         # OpenSTA timing analysis script
-│   └── run_synth.sh        # One-command Docker (openroad/orfs) synthesis runner
+│   ├── synth_asic.ys       # Standalone Yosys Nangate45 ASIC synthesis
+│   ├── run_orfs.sh         # One-command full RTL-to-GDS (GDSII + post-route STA) runner
+│   └── run_synth.sh        # One-command Yosys FPGA/ASIC resource runner
 ├── tb/
 │   ├── tb_post_proc.v      # Standalone post_proc unit testbench (20/20 checks)
 │   ├── tb_tpu_axil.v       # AXI4-Lite wrapper testbench (21/21 checks)
@@ -142,11 +145,32 @@ Verified with Icarus Verilog (`iverilog -g2001 -Wall` lint + `iverilog -g2012 -W
 
 ---
 
-## Synthesis & Area Results (`synth/`)
+## Synthesis, Timing & Physical Implementation (`synth/`)
 
-Post-synthesis resource and cell-area estimates captured with **Yosys 0.68+post** (via `openroad/orfs:latest`, snapshot at commit `aa1df48`, prior to the 1-bit `post_proc` adder widening; post-P&R timing closure not yet run) — reproduce with `bash synth/run_synth.sh`.
+### 1. Full RTL-to-GDSII Post-Route Closure (`tpu_top` — Nangate45 45nm via OpenROAD-flow-scripts)
 
-### Xilinx 7-Series (Artix-7 / `xc7`) FPGA Utilization
+Executed end-to-end (**Yosys Synthesis → Floorplan → Global/Detailed Placement → CTS → Global/Detailed Route → GDSII**) on the current RTL (including the widened 33-bit `post_proc` datapath) using `openroad/orfs:latest` (`Yosys 0.68+post` + OpenROAD/OpenSTA). Reproduce with `bash synth/run_orfs.sh` using [config.mk](synth/orfs_nangate45/config.mk) and [constraint.sdc](synth/orfs_nangate45/constraint.sdc):
+
+| Post-Route Signoff Metric | Measured Result (`6_report.json` / `6_finish.rpt`) |
+| :--- | :--- |
+| **Target Clock Constraint (`core_clock`)** | **333.3 MHz (`3.00 ns`)**, 20% (`0.60 ns`) I/O delay, `max_fanout = 16` |
+| **Achieved Post-Route $f_{\max}$** | **`366.22 MHz`** (`period_min = 2.73 ns`) |
+| **Setup Timing (WNS / TNS / Violations)** | **`+0.27 ns`** (MET) / `0.00 ns` / **0 violations** |
+| **Hold Timing (WNS / TNS / Violations)** | **`+0.094 ns`** (MET) / `0.00 ns` / **0 violations** |
+| **Clock Tree Skew (CTS)** | `18.8 ps` (`356` clock buffers + `73` clock inverters) |
+| **Detailed Route DRC Violations** | **`0` violations** (`6_final.gds` generated, 25 MB) |
+| **Die Area / Core Area** | **`89,176.9 μm²` (`0.089 mm²`)** / `86,170.7 μm²` |
+| **Standard-Cell Area / Utilization** | **`43,054.8 μm²`** (`27,450` std cells, `1,543` sequential FFs, `49.96%` util) |
+| **Total Power @ 333.3 MHz** | **`35.47 mW`** (`16.97 mW` internal + `17.65 mW` switching + `0.86 mW` leakage) |
+| **Worst VDD IR Drop (1.1 V rail)** | `6.37 mV` (`0.58%`) |
+
+- **Overall Critical Path (`+0.27 ns` slack, `2.73 ns` min period):** `active_bank` FF → Ping-Pong bias mux → 33-bit `post_proc` → 16:1 `rd_idx` output mux → `rd_c_quant[6]` (includes `0.60 ns` external output delay).
+- **Internal Reg-to-Reg Critical Path (`+0.49 ns` slack, ~`398 MHz`):** `active_bank` FF → Ping-Pong matrix mux → combinational triangular input skewer → `mac_pe(0,1)` `INT8×INT8` MAC → `acc_out[31]`.
+- **Note:** Post-route DRV check reports `0` max-slew and `0` max-fanout violations, and `2` minor max-capacitance margins (`-3.41 fF` / `-2.03 fF` on two internal nets) at 333.3 MHz.
+
+### 2. Xilinx 7-Series (Artix-7 / `xc7`) FPGA Synthesis (`Yosys 0.68+post`)
+
+Post-synthesis FPGA resource mapping (reproduce with `bash synth/run_synth.sh`; pre-33-bit `post_proc` snapshot at commit `aa1df48`):
 
 | Design Target | DSP48E1 | LUTs (LUT1–LUT6) | Flip-Flops (FDCE/FDPE) | CARRY4 | Distributed RAM (`RAM32M`) | Clock Buffers (`BUFG`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -155,15 +179,6 @@ Post-synthesis resource and cell-area estimates captured with **Yosys 0.68+post*
 
 - **Exact 1:1 DSP Inference:** All 16 signed `INT8 × INT8 → INT32` MAC PEs map cleanly to **16 `DSP48E1`** slices.
 - **Automatic Distributed SRAM Inference:** Both 32-entry dual-clock Gray-code `async_fifo` buffers map cleanly to **15 `RAM32M`** primitives across **2 independent clock domains (`BUFG`)**.
-
-### Nangate45 (45nm) ASIC Standard-Cell Area (`tpu_top`)
-
-| Module | Standard Cells | Chip Area ($\mu\text{m}^2$) | Share |
-| :--- | :---: | :---: | :---: |
-| `systolic_array` (16 × `mac_pe` @ 1,041.66 $\mu\text{m}^2$) | 12,496 | 16,666.50 | 52.0% |
-| `post_proc` (16 × Bias+ReLU+Clamp @ 457.25 $\mu\text{m}^2$) | 5,600 | 7,316.06 | 22.8% |
-| `tpu_top` local (Ping-Pong + Skewer + FSM) | 3,797 | 8,048.89 | 25.1% |
-| **Total (`tpu_top`, 1,605 `DFFR_X1` FFs)** | **21,893** | **32,031.45 $\mu\text{m}^2$ (`0.032 mm²`)** | **100.0%** |
 
 ---
 
