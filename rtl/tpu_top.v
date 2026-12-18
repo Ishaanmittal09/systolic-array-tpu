@@ -35,12 +35,12 @@ module tpu_top #(
     input  wire                         wr_en,
     input  wire [1:0]                   wr_sel,   // 0: A, 1: B, 2: Bias[col]
     input  wire [3:0]                   wr_idx,   // 0..15 for A/B, 0..3 for Bias
-    input  wire signed [ACC_WIDTH-1:0]  wr_data,
+    input  wire [ACC_WIDTH-1:0]         wr_data,
 
     // Result readback interface (combinational read)
     input  wire [3:0]                   rd_idx,   // 0..15 row-major
-    output wire signed [ACC_WIDTH-1:0]  rd_c_raw,
-    output wire signed [DATA_WIDTH-1:0] rd_c_quant,
+    output wire [ACC_WIDTH-1:0]         rd_c_raw,
+    output wire [DATA_WIDTH-1:0]        rd_c_quant,
 
     // Hardware performance counters
     output reg  [31:0]                  cycle_count,
