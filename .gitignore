@@ -1,4 +1,5 @@
 build/
+synth/reports/
 *.vcd
 *.vvp
 *.log
